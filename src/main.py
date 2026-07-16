@@ -38,6 +38,7 @@ from pathlib import Path
 
 from graph import build_graph
 from state import initial_state
+from langgraph.types import Command
 
 REPO_URL = "https://github.com/pallets/flask.git"
 REPO_DIR = Path(__file__).parent.parent / "data" / "repos" / "flask"
@@ -54,7 +55,63 @@ async def main():
     # A UUID-per-run would also be valid and makes "resume my last run on this repo"
     # easier to do by hand later in Phase 4 (you'd store the last used UUID).
     config = {"configurable": {"thread_id": f"{REPO_URL}:{uuid.uuid4()}"}}
-    final_state = await app.ainvoke(state, config=config)
+
+    # First run - will execute until human_approval_node interrupts (if approval needed)
+    current_state = await app.ainvoke(state, config=config)
+
+    # Check if we're waiting for human approval at the human_approval_node
+    # This is indicated by approved_function_names being None (unchanged from initial state)
+    # which means we've processed through context_node but human_approval_node is paused at interrupt()
+    if current_state["approved_function_names"] is None:
+
+        # Extract the data we need to show the user from current state
+        impacted = current_state["impacted_functions"]
+        top_n = current_state["top_n"]
+
+        # Take the top N functions for consideration
+        top_functions = impacted[:top_n] if impacted else []
+
+        # Display the options to the user
+        print("\n" + "="*60)
+        print("HUMAN-IN-THE-LOOP APPROVAL REQUIRED")
+        print("="*60)
+        print(f"Top {len(top_functions)} functions by risk score:")
+        for i, func in enumerate(top_functions, 1):
+            mut_str = " [MUTATES GLOBALS]" if func.mutates_globals else ""
+            print(f"  {i}. {func.qualified_name} (risk: {func.risk_score}, depth: {func.depth}{mut_str})")
+        print("\nEnter your selection (e.g., '1,3,5' or 'all' or 'none'):")
+        print("="*60)
+
+        # Get user input
+        user_input = input().strip()
+
+        # Process the user input (same logic as in human_approval_node)
+        approved_names = []
+        if user_input is not None:
+            user_input = user_input.strip().lower()
+            if user_input == "all":
+                approved_names = [f.qualified_name for f in top_functions]
+            elif user_input == "none":
+                approved_names = []  # No functions selected
+            else:
+                # Parse comma-separated numbers
+                try:
+                    indices = [int(x.strip())-1 for x in user_input.split(",") if x.strip().isdigit()]
+                    # We need to get the qualified_name from the actual ImpactedFunction objects
+                    approved_names = [top_functions[i].qualified_name
+                                    for i in indices if 0 <= i < len(top_functions)]
+                except (ValueError, IndexError):
+                    # If parsing fails, default to empty list (no functions)
+                    print("WARNING: Invalid input received. No functions will be selected for testing.")
+                    approved_names = []
+
+        print(f"\nSelected {len(approved_names)} functions for test generation.")
+
+        # Resume the graph with the user's input
+        final_state = await app.ainvoke(Command(resume=user_input), config=config)
+    else:
+        # No interruption occurred - we already have the final state
+        final_state = current_state
 
     print("\n===== RUN COMPLETE =====")
     print(f"Functions parsed:     {sum(len(f.functions) for f in final_state['parsed_files'])}")

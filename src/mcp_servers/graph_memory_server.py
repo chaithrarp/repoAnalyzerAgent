@@ -32,6 +32,14 @@ SRC_DIR = Path(__file__).resolve().parent.parent  # mcp_servers/ -> src/
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from dotenv import load_dotenv
+load_dotenv(SRC_DIR.parent / ".env")  # -> codegraph/.env — correct for your layout
+
+env_path = SRC_DIR.parent / ".env"
+result = load_dotenv(env_path)
+print(f"DEBUG: loading .env from {env_path}", file=sys.stderr)
+print(f"DEBUG: load_dotenv returned {result}", file=sys.stderr)
+print(f"DEBUG: file exists = {env_path.exists()}", file=sys.stderr)
 from mcp.server.fastmcp import FastMCP
 
 from graph_loader import (
@@ -74,23 +82,17 @@ def wipe_and_setup_tool() -> dict:
 
 @mcp.tool()
 def push_nodes_tool(nodes: list[dict]) -> dict:
-    """Push function nodes into the graph in batches. Direct wrap of
-    graph_loader.push_nodes. Each node dict needs: qualified_name, name,
-    file_path, start_line, end_line, mutates_globals."""
     driver = _get_shared_driver()
-    push_nodes(driver, nodes)
-    return {"status": "ok", "nodes_pushed": len(nodes)}
+    result = push_nodes(driver, nodes)
+    return {"status": "ok", "nodes_pushed": len(nodes), "nodes_created": result["nodes_created"]}
 
 
 @mcp.tool()
 def push_edges_tool(edges: list[dict]) -> dict:
-    """Push CALLS relationships into the graph in batches. Direct wrap
-    of graph_loader.push_edges. Each edge dict needs: caller, callee,
-    confidence, in_loop, in_try_except. Both endpoints must already
-    exist as nodes (created via push_nodes_tool first)."""
     driver = _get_shared_driver()
-    push_edges(driver, edges)
-    return {"status": "ok", "edges_pushed": len(edges)}
+    result = push_edges(driver, edges)
+    return {"status": "ok", "edges_pushed": len(edges), "relationships_created": result["relationships_created"]}
+    
 
 
 @mcp.tool()

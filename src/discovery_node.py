@@ -127,6 +127,16 @@ async def discovery_node(state: CodegraphState) -> dict:
 
             print(f"[..] Pushing {len(graph_edges)} edges")
             await session.call_tool("push_edges_tool", {"edges": graph_edges})
+            print(f"[..] Pushing {len(graph_nodes)} nodes")
+            result = await session.call_tool("push_nodes_tool", {"nodes": graph_nodes})
+            push_data = unwrap_tool_result(result)
+            print(f"  nodes_created={push_data['nodes_created']}")
+
+            print(f"[..] Pushing {len(graph_edges)} edges")
+            result = await session.call_tool("push_edges_tool", {"edges": graph_edges})
+            push_data = unwrap_tool_result(result)
+            print(f"  relationships_created={push_data['relationships_created']}")
+
 
             sample_result = await session.call_tool("sample_queries_tool", {})
             sample_data = unwrap_tool_result(sample_result)

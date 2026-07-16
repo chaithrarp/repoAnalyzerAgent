@@ -11,33 +11,56 @@ import os
 from neo4j import GraphDatabase
 from dotenv import load_dotenv
 
-load_dotenv()  # reads NEO4J_URI / NEO4J_USER / NEO4J_PASSWORD from .env
+load_dotenv()  # reads NEO4J_URI / NEO4J_USER / NEO4J_PASSWORD / NEO4J_DATABASE from .env
 
-URI = os.environ["NEO4J_URI"]
+
+def _normalize_neo4j_uri(uri: str) -> str:
+    """Normalize the Neo4j URI to use self-signed certificate mode when needed."""
+    if uri.startswith("neo4j+s://"):
+        return "neo4j+ssc://" + uri[len("neo4j+s://") :]
+    return uri
+
+URI = _normalize_neo4j_uri(os.environ["NEO4J_URI"])
 USER = os.environ["NEO4J_USER"]
 PASSWORD = os.environ["NEO4J_PASSWORD"]
+NEO4J_DATABASE = os.environ.get("NEO4J_DATABASE")
 
 
 def get_driver():
     return GraphDatabase.driver(URI, auth=(USER, PASSWORD))
 
 
+def _session(driver):
+    return driver.session(database=NEO4J_DATABASE) if NEO4J_DATABASE else driver.session()
+
+
 def wipe_and_setup(driver):
     """Clear old data and add a uniqueness constraint so re-runs don't duplicate nodes."""
-    with driver.session() as session:
+    with _session(driver) as session:
         session.run("MATCH (n) DETACH DELETE n")
         session.run(
             "CREATE CONSTRAINT function_qname IF NOT EXISTS "
             "FOR (f:Function) REQUIRE f.qualified_name IS UNIQUE"
         )
 
+import time
+from neo4j.exceptions import ServiceUnavailable, SessionExpired
 
-def push_nodes(driver, nodes: list[dict], batch_size: int = 500):
-    """
-    Push all function nodes in batches using UNWIND, which is Neo4j's way of
-    saying "run this same Cypher pattern once per item in this list" - much
-    faster than one round-trip per node.
-    """
+
+def _run_with_retry(driver, query, max_attempts=3, **params):
+    last_exc = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            with _session(driver) as session:
+                result = session.run(query, **params)
+                return [dict(record) for record in result]
+        except (ServiceUnavailable, SessionExpired) as e:
+            last_exc = e
+            print(f"[graph_loader] transient Neo4j error (attempt {attempt}/{max_attempts}): {e}")
+            time.sleep(1.5 * attempt)  # simple backoff
+    raise last_exc
+
+def push_nodes(driver, nodes: list[dict], batch_size: int = 500) -> dict:
     query = """
     UNWIND $batch AS row
     MERGE (f:Function {qualified_name: row.qualified_name})
@@ -47,19 +70,16 @@ def push_nodes(driver, nodes: list[dict], batch_size: int = 500):
         f.end_line = row.end_line,
         f.mutates_globals = row.mutates_globals
     """
-    with driver.session() as session:
+    total_created = 0
+    with _session(driver) as session:
         for i in range(0, len(nodes), batch_size):
-            session.run(query, batch=nodes[i:i + batch_size])
+            result = session.run(query, batch=nodes[i:i + batch_size])
+            summary = result.consume()
+            total_created += summary.counters.nodes_created
+    return {"nodes_created": total_created}
 
 
-def push_edges(driver, edges: list[dict], batch_size: int = 500):
-    print(f"DEBUG: push_edges loaded from {__file__}")
-    """
-    Push CALLS relationships, including confidence + control-context
-    properties (Phase 1). We MATCH both ends by qualified_name (already
-    created by push_nodes) rather than MERGE-creating new nodes here, so a
-    typo in matching can never silently invent a phantom function.
-    """
+def push_edges(driver, edges: list[dict], batch_size: int = 500) -> dict:
     query = """
     UNWIND $batch AS row
     MATCH (a:Function {qualified_name: row.caller})
@@ -69,9 +89,14 @@ def push_edges(driver, edges: list[dict], batch_size: int = 500):
         r.in_loop = row.in_loop,
         r.in_try_except = row.in_try_except
     """
-    with driver.session() as session:
+    total_created = 0
+    with _session(driver) as session:
         for i in range(0, len(edges), batch_size):
-            session.run(query, batch=edges[i:i + batch_size])
+            result = session.run(query, batch=edges[i:i + batch_size])
+            summary = result.consume()
+            total_created += summary.counters.relationships_created
+    return {"relationships_created": total_created}
+
 
 def find_impacted_functions(driver, target_qualified_name: str, max_depth: int = 5):
     """
@@ -97,14 +122,14 @@ def find_impacted_functions(driver, target_qualified_name: str, max_depth: int =
            caller.end_line AS end_line
     ORDER BY depth
     """
-    with driver.session() as session:
+    with _session(driver) as session:
         result = session.run(query, target=target_qualified_name)
         return [dict(record) for record in result]
 
 
 def sample_queries(driver):
     """Run the first two 'real' graph questions to prove the load worked."""
-    with driver.session() as session:
+    with _session(driver) as session:
         print("\n===== Function with the most callers (who depends on it most) =====")
         result = session.run("""
             MATCH (caller:Function)-[:CALLS]->(f:Function)

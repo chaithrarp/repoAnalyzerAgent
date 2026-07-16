@@ -1,0 +1,9 @@
+﻿gitpython
+neo4j==6.0.2
+python-dotenv==1.2.2
+langgraph
+langchain
+langchain-openai
+tree-sitter
+tree-sitter-python
+mcp

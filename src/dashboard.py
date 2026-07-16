@@ -26,9 +26,13 @@ from test_generation import rerun_and_compare
 
 # ---- adjust these three to match main.py's existing connection setup ----
 
-NEO4J_URI="your_neo4j_connection_string_here"
-NEO4J_USER="your_neo4j_username_here"
-NEO4J_PASSWORD="your_neo4j_password_here"
+#NEO4J_URI="your_neo4j_connection_string_here"
+#NEO4J_USER="your_neo4j_username_here"
+#NEO4J_PASSWORD="your_neo4j_password_here"
+
+NEO4J_URI="neo4j+s://733aea9f.databases.neo4j.io"
+NEO4J_USERNAME="733aea9f
+NEO4J_PASSWORD="7-J7wUPmjHGeyyysNFnb1WnuOsUd_KUmyxWexEI4mAM"
 # ---------------------------------------------------------------------
 
 REPO_SRC_DIR = Path(__file__).parent.parent / "data" / "repos" / "flask" / "src"

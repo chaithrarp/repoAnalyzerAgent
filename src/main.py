@@ -33,6 +33,7 @@ the same kind of tests the old script did.
 """
 
 import asyncio
+import uuid
 from pathlib import Path
 
 from graph import build_graph
@@ -48,10 +49,11 @@ async def main():
 
     # Step 3.1: thread_id is required once the graph is compiled with a
     # checkpointer - it's the key LangGraph saves/loads this run's state
-    # under. Using REPO_URL as the thread_id means re-running against the
-    # same repo resumes/overwrites the same thread rather than starting
-    # a fresh untracked one each time.
-    config = {"configurable": {"thread_id": REPO_URL}}
+    # under. Using REPO_URL with a UUID ensures each run gets a unique thread.
+    # A timestamp-based approach could collide if started in the same second.
+    # A UUID-per-run would also be valid and makes "resume my last run on this repo"
+    # easier to do by hand later in Phase 4 (you'd store the last used UUID).
+    config = {"configurable": {"thread_id": f"{REPO_URL}:{uuid.uuid4()}"}}
     final_state = await app.ainvoke(state, config=config)
 
     print("\n===== RUN COMPLETE =====")

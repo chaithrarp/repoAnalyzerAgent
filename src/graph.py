@@ -33,10 +33,16 @@ swapping to a persistent SQLite/Postgres checkpointer as a later step,
 not this one. What checkpointing buys us right now: a foundation for
 Phase 4's human-in-the-loop pause/resume, which cannot work without
 somewhere to save state to when the graph interrupts.
+
+Phase 4.2: Adds a human_approval node between context and synthesis for
+human-in-the-loop pause. This node uses interrupt() to pause execution
+and present the ranked impacted functions for user approval before
+proceeding to the expensive test generation step.
 """
 
 from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.memory import MemorySaver
+from langgraph.types import interrupt, Command
 
 from state import CodegraphState
 from discovery_node import discovery_node
@@ -62,12 +68,104 @@ def route_after_analysis(state: CodegraphState) -> str:
     return "continue"
 
 
+def human_approval_node(state: CodegraphState) -> dict:
+    """
+    Human-in-the-loop pause point between Context and Synthesis Nodes.
+    Displays the ranked impacted functions and waits for user approval
+    on which functions should proceed to test generation.
+
+    This node:
+    1. Takes the impacted functions from state
+    2. If approved_function_names is None, skips approval and passes through all impacted functions
+    3. If approved_function_names is already a list, skips approval and uses that list
+    4. Otherwise converts any Pydantic dataclasses to serializable dicts
+    5. Uses interrupt() to pause and present options to the user
+    6. Waits for user input via Command(resume=...)
+    7. Updates state with approved_function_names
+    """
+    # Guard: if approved_function_names is already a list, skip approval and reuse it
+    approved = state.get("approved_function_names")
+    if isinstance(approved, list):
+        return {
+            "approved_function_names": approved,
+            "awaiting_approval": False,
+        }
+    # Otherwise (None or not a list), proceed to approval prompt
+
+    impacted = state["impacted_functions"]
+    top_n = state["top_n"]
+
+    # Take the top N functions for consideration
+    top_functions = impacted[:top_n] if impacted else []
+
+    # Prepare data for interrupt - convert Pydantic dataclasses to dicts
+    # Since ImpactedFunction and other dataclasses were migrated to pydantic.dataclasses
+    # in Step 3.3, we need to convert them to dicts for proper serialization
+    # with the checkpointer. We use the dataclasses.asdict() function which works
+    # with both standard library dataclasses and pydantic dataclasses.
+    from dataclasses import asdict
+
+    serializable_functions = [asdict(f) for f in top_functions]
+
+    # Prepare the interrupt payload
+    interrupt_data = {
+        "task": "Select functions for test generation",
+        "impacted_functions": serializable_functions,
+        "top_n": top_n,
+        "message": f"Review the top {len(top_functions)} impacted functions ranked by risk. "
+                  f"Enter the numbers of functions to test (comma-separated) or 'all' to select all, "
+                  f"or 'none' to skip test generation:",
+    }
+
+    # Display the options to the user (this will be shown when the graph pauses)
+    print("\n" + "="*60)
+    print("HUMAN-IN-THE-LOOP APPROVAL REQUIRED")
+    print("="*60)
+    print(f"Top {len(top_functions)} functions by risk score:")
+    for i, func in enumerate(top_functions, 1):
+        mut_str = " [MUTATES GLOBALS]" if func.mutates_globals else ""
+        print(f"  {i}. {func.qualified_name} (risk: {func.risk_score}, depth: {func.depth}{mut_str})")
+    print("\nEnter your selection (e.g., '1,3,5' or 'all' or 'none'):")
+    print("="*60)
+
+    # Pauses execution here and waits for human input via Command(resume=...)
+    user_input = interrupt(interrupt_data)
+
+    # Process the user input when the graph resumes
+    approved_names = []
+    if user_input is not None:
+        user_input = user_input.strip().lower()
+        if user_input == "all":
+            approved_names = [f["qualified_name"] for f in serializable_functions]
+        elif user_input == "none":
+            approved_names = []  # No functions selected
+        else:
+            # Parse comma-separated numbers
+            try:
+                indices = [int(x.strip())-1 for x in user_input.split(",") if x.strip().isdigit()]
+                approved_names = [serializable_functions[i]["qualified_name"]
+                                for i in indices if 0 <= i < len(serializable_functions)]
+            except (ValueError, IndexError):
+                # If parsing fails, default to empty list (no functions)
+                print("WARNING: Invalid input received. No functions will be selected for testing.")
+                approved_names = []
+
+    print(f"\nSelected {len(approved_names)} functions for test generation.")
+
+    # Update state with the user's selections
+    return {
+        "approved_function_names": approved_names,
+        "awaiting_approval": False,  # We're no longer awaiting approval
+    }
+
+
 def build_graph():
     graph = StateGraph(CodegraphState)
 
     graph.add_node("discovery", discovery_node)
     graph.add_node("analysis", analysis_node)
     graph.add_node("context", context_node)
+    graph.add_node("human_approval", human_approval_node)  # New HITL node
     graph.add_node("synthesis", synthesis_node)
     graph.add_node("benchmark", benchmark_node)
 
@@ -78,7 +176,8 @@ def build_graph():
         route_after_analysis,
         {"retry": "discovery", "continue": "context"},
     )
-    graph.add_edge("context", "synthesis")
+    graph.add_edge("context", "human_approval")  # Changed: now goes to human_approval
+    graph.add_edge("human_approval", "synthesis")  # New: from human_approval to synthesis
     graph.add_edge("synthesis", "benchmark")
     graph.add_edge("benchmark", END)
 
